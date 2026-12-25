@@ -20,14 +20,10 @@ final class ModelUsageTotals {
     /// ~0.4s, so this runs at most once per `minInterval`.
     func transcriptTotals(now: Date = Date()) -> [String: DayTokens] {
         if let last = lastScan, now.timeIntervalSince(last) < minInterval { return cached }
-        var totals: [String: DayTokens] = [:]
-        if let walker = FileManager.default.enumerator(atPath: projectsDir) {
-            for case let rel as String in walker where rel.hasSuffix(".jsonl") {
-                for (model, tokens) in scanner.usage(atPath: "\(projectsDir)/\(rel)").perModel {
-                    totals[model, default: DayTokens()] += tokens
-                }
-            }
-        }
+        let walker = FileManager.default.enumerator(atPath: projectsDir)
+        let paths = (walker?.compactMap { $0 as? String } ?? []).filter { $0.hasSuffix(".jsonl") }
+        var seen = Set<String>()
+        let totals = scanner.usage(atPaths: paths.map { "\(projectsDir)/\($0)" }, seen: &seen).perModel
         cached = totals
         lastScan = now
         return totals

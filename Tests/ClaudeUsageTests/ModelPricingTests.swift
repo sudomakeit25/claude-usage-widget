@@ -10,17 +10,40 @@ final class ModelPricingTests: XCTestCase {
         XCTAssertEqual(ModelPricing.rates(for: "CLAUDE-FABLE-5-1"), ModelPricing.fable51)
         XCTAssertEqual(ModelPricing.rates(for: "claude-haiku-4-5-20251001"), ModelPricing.haiku)
         XCTAssertEqual(ModelPricing.rates(for: "claude-sonnet-4-6"), ModelPricing.sonnet)
-        XCTAssertEqual(ModelPricing.rates(for: "claude-opus-5-5"), ModelPricing.opus55)
-        for id in ["claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5-20251101", "anthropic.Claude.Opus"] {
+        XCTAssertEqual(ModelPricing.rates(for: "claude-haiku-5-5"), ModelPricing.haiku55)
+        XCTAssertEqual(ModelPricing.rates(for: "claude-sonnet-4-20250514"), ModelPricing.sonnet)
+        XCTAssertEqual(ModelPricing.rates(for: "claude-3-5-sonnet-20241022"), ModelPricing.sonnet)
+        XCTAssertEqual(ModelPricing.rates(for: "claude-sonnet-5"), ModelPricing.sonnet5)
+        XCTAssertEqual(ModelPricing.rates(for: "claude-sonnet-5-6"), ModelPricing.sonnet55)
+        for id in ["claude-opus-5-5", "claude-opus-5-6", "claude-opus-5-6[1m]", "us.anthropic.claude-opus-5-6-v1"] {
+            XCTAssertEqual(ModelPricing.rates(for: id), ModelPricing.opus55, id)
+        }
+        for id in ["claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5-20251101", "claude-opus-4-5@20251101"] {
             XCTAssertEqual(ModelPricing.rates(for: id), ModelPricing.opus, id)
         }
         for id in ["claude-opus-4-1-20250805", "claude-opus-4-0", "claude-opus-4-20250514", "claude-3-opus-20240229"] {
             XCTAssertEqual(ModelPricing.rates(for: id), ModelPricing.opusLegacy, id)
         }
-        // Unknown and empty ids fall back to Opus; an unreleased Fable gets the newest Fable rates
-        XCTAssertEqual(ModelPricing.rates(for: "gateway.example.high"), ModelPricing.opus)
-        XCTAssertEqual(ModelPricing.rates(for: ""), ModelPricing.opus)
+        // An unreleased version gets its family's newest rates
         XCTAssertEqual(ModelPricing.rates(for: "claude-fable-5-3"), ModelPricing.fable52)
+        XCTAssertEqual(ModelPricing.rates(for: "claude-opus-6"), ModelPricing.opus55)
+    }
+
+    func testModelsWithoutAKnownPrice() {
+        for id in ["gateway.example.model", "gateway.example.high", "anthropic.Claude.Opus",
+                   "<synthetic>", "unknown", "", "claude-instant", "claude-opus", "5-5-opus-claude", "gpt-5-5"] {
+            XCTAssertNil(ModelPricing.rates(for: id), id)
+            XCTAssertEqual(ModelPricing.cost(DayTokens(input: 1_000_000), model: id), 0, id)
+        }
+    }
+
+    func testOneHourCacheWritesCostTwiceInput() {
+        let m = 1_000_000
+        let mixed = DayTokens(cacheCreate: 3 * m, cacheCreate1h: 2 * m)
+        XCTAssertEqual(ModelPricing.opus55.cost(mixed), 5 + 2 * 8, accuracy: 1e-9)
+        XCTAssertEqual(ModelPricing.fable52.cost(mixed), 10 + 2 * 16, accuracy: 1e-9)
+        XCTAssertEqual(ModelPricing.opus.cost(DayTokens(cacheCreate: m, cacheCreate1h: m)), 10, accuracy: 1e-9)
+        XCTAssertEqual(ModelPricing.opus.cost(DayTokens(cacheCreate: m)), 6.25, accuracy: 1e-9)
     }
 
     func testCostUsesEveryTokenKind() {
@@ -47,6 +70,27 @@ final class ModelPricingTests: XCTestCase {
         XCTAssertEqual(session().estimatedCost, 5, accuracy: 1e-9)
         // Live cost from Claude Code wins
         XCTAssertEqual(session(model: ["claude-fable-5-1": m], live: 3).estimatedCost, 3)
+        // A model with no price adds nothing, and never falls back to Opus rates
+        XCTAssertEqual(session(model: ["gateway.example.model": m, "claude-opus-5-6": m]).estimatedCost, 4, accuracy: 1e-9)
+        XCTAssertEqual(session(model: ["gateway.example.model": m]).estimatedCost, 0)
+    }
+
+    func testCostBreakdownOrderAndUnpricedModels() {
+        let m = DayTokens(input: 1_000_000)
+        let rows = ModelCostItem.breakdown([
+            session(model: ["claude-opus-5-6": m, "gateway.example.model": m, "<synthetic>": DayTokens()]),
+            session(model: ["claude-fable-5-1": m, "claude-opus-5-6": m, "claude-haiku-4-5-20251001": m, "claude-haiku-4-5": m]),
+        ])
+        XCTAssertEqual(rows, [ModelCostItem(model: "Fable 5.1", cost: 10), ModelCostItem(model: "Opus 5.6", cost: 8),
+                              ModelCostItem(model: "Haiku 4.5", cost: 2), ModelCostItem(model: "gateway.example.model", cost: nil)])
+        XCTAssertTrue(ModelCostItem.breakdown([]).isEmpty)
+    }
+
+    func testBadgeModelIgnoresSubagents() {
+        var s = session(model: ["claude-opus-5-6": DayTokens(output: 10), "claude-sonnet-5-6": DayTokens(output: 99)])
+        XCTAssertEqual(s.shortModelName, "Sonnet 5.6")
+        s.mainModelTokens = ["claude-opus-5-6": DayTokens(output: 10)]
+        XCTAssertEqual(s.shortModelName, "Opus 5.6")
     }
 
     func testDailyCostSplitsByDayAndModel() {
@@ -58,5 +102,7 @@ final class ModelPricingTests: XCTestCase {
         // Without the per-model breakdown, days fall back to current Opus rates
         XCTAssertEqual(session(dayTokens: ["2026-11-01": m]).dailyCost, ["2026-11-01": 5])
         XCTAssertTrue(session().dailyCost.isEmpty)
+        // A day spent only on a model with no price is there, at 0
+        XCTAssertEqual(session(daily: ["gateway.example.model": ["2026-11-01": m]], dayTokens: ["2026-11-01": m]).dailyCost, ["2026-11-01": 0])
     }
 }

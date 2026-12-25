@@ -41,11 +41,12 @@ final class ModelUsageTotalsTests: TranscriptTestCase {
         _ = try write(Lines.assistant(id: "a") + "\n", to: "proj/main.jsonl")
         _ = try write(Lines.assistant(id: "b", model: "claude-fable-5-1") + "\n", to: "proj/session/subagents/agent.jsonl")
         _ = try write(Lines.assistant(id: "c") + "\n", to: "proj/notes.txt")
+        _ = try write(Lines.assistant(id: "a") + "\n", to: "proj/fork.jsonl")
 
         let totals = ModelUsageTotals(projectsDir: dir.path, minInterval: 60)
         let start = Date()
         let first = totals.transcriptTotals(now: start)
-        XCTAssertEqual(first["claude-opus-5-5"]?.input, 10, "non-jsonl files are ignored")
+        XCTAssertEqual(first["claude-opus-5-5"]?.input, 10, "non-jsonl files and copied calls are ignored")
         XCTAssertEqual(first["claude-fable-5-1"]?.input, 10, "subagent transcripts count")
 
         try append(Lines.assistant(id: "d") + "\n", to: dir.appendingPathComponent("proj/main.jsonl").path)

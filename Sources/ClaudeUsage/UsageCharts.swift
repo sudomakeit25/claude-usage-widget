@@ -362,32 +362,10 @@ struct UsageChartsView: View {
 
     // MARK: - Cost by Model (from transcripts)
 
-    // Sum per-model token usage across all sessions' transcripts, then price
-    // by model family. Transcripts include every API call ever made (with
-    // model + usage tags), so this matches the cumulative/monthly totals.
-    // Older versions read from stats-cache.json which only tracks ~50% of
-    // sessions and lags by days.
-    private var modelCosts: [ModelCostItem] {
-        var byModel: [String: DayTokens] = [:]
-        for s in sessions {
-            for (model, tokens) in s.modelTokens {
-                var entry = byModel[model] ?? DayTokens()
-                entry.input += tokens.input
-                entry.output += tokens.output
-                entry.cacheRead += tokens.cacheRead
-                entry.cacheCreate += tokens.cacheCreate
-                byModel[model] = entry
-            }
-        }
-        return byModel
-            .map { id, t in
-                ModelCostItem(model: prettyModelName(id), cost: ModelPricing.rates(for: id).cost(t))
-            }
-            .filter { $0.cost > 0 }
-            .sorted { $0.cost > $1.cost }
-    }
-
-    private struct ModelCostItem { let model: String; let cost: Double }
+    // Transcripts include every API call (with model + usage tags), so this
+    // matches the cumulative/monthly totals. Older versions read from
+    // stats-cache.json which only tracks ~50% of sessions and lags by days.
+    private var modelCosts: [ModelCostItem] { ModelCostItem.breakdown(sessions) }
 
     private func prettyModelName(_ id: String) -> String {
         ModelName.short(id)
@@ -462,19 +440,20 @@ struct UsageChartsView: View {
 
     private var costByModelChart: some View {
         let data = modelCosts
-        let total = data.reduce(0) { $0 + $1.cost }
+        let total = data.reduce(0) { $0 + ($1.cost ?? 0) }
+        let hasUnpriced = data.contains { $0.cost == nil }
         return Group {
             if !data.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(String(format: "Total: $%.2f", total))
+                    Text(String(format: "Total: $%.2f", total) + (hasUnpriced ? "  ·  models with no price not included" : ""))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Chart(data, id: \.model) { item in
-                        BarMark(x: .value("Cost", item.cost), y: .value("Model", item.model))
+                        BarMark(x: .value("Cost", item.cost ?? 0), y: .value("Model", item.model))
                             .foregroundStyle(Color.green.gradient)
                             .cornerRadius(3)
                             .annotation(position: .trailing) {
-                                Text(String(format: "$%.2f", item.cost))
+                                Text(item.cost.map { String(format: "$%.2f", $0) } ?? "no price")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }

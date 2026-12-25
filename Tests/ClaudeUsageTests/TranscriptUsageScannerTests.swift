@@ -41,12 +41,51 @@ final class TranscriptUsageScannerTests: TranscriptTestCase {
         XCTAssertEqual(summed, usage.total)
     }
 
-    func testSameIdNonConsecutiveIsCountedAgain() throws {
-        // Dedupe relies on repeats being consecutive, which is how Claude Code
-        // writes them; an interleaved id is treated as a new response
+    func testSameIdIsCountedOnceEvenWhenInterleaved() throws {
         let text = [Lines.assistant(id: "a"), Lines.assistant(id: "b"), Lines.assistant(id: "a")].joined(separator: "\n") + "\n"
         let path = try write(text)
-        XCTAssertEqual(TranscriptUsageScanner().usage(atPath: path).total.input, 30)
+        XCTAssertEqual(TranscriptUsageScanner().usage(atPath: path).total.input, 20)
+    }
+
+    func testLastLineOfAResponseReplacesPartialUsage() throws {
+        // Subagent transcripts log a partial output count first
+        let scanner = TranscriptUsageScanner()
+        let path = try write(Lines.assistant(id: "a", output: 2) + "\n")
+        XCTAssertEqual(scanner.usage(atPath: path).total.output, 2)
+        try append(Lines.assistant(id: "a", output: 450), to: path)
+        XCTAssertEqual(scanner.usage(atPath: path).total.output, 450, "final line not yet ended by a newline")
+        try append("\n" + Lines.assistant(id: "b", output: 5) + "\n", to: path)
+        XCTAssertEqual(scanner.usage(atPath: path).total.output, 455)
+    }
+
+    func testOneHourCacheWritesAreReadSeparately() throws {
+        let text = [Lines.assistant(id: "a", cacheCreate: 90, cacheCreate1h: 60), Lines.assistant(id: "b", cacheCreate: 10),
+                    // More than the total can't happen; never let it make the 5 minute part negative
+                    Lines.assistant(id: "c", cacheCreate: 1, cacheCreate1h: 7)].joined(separator: "\n") + "\n"
+        let total = TranscriptUsageScanner().usage(atPath: try write(text)).total
+        XCTAssertEqual(total.cacheCreate, 101)
+        XCTAssertEqual(total.cacheCreate1h, 61)
+    }
+
+    func testCallsCopiedIntoAForkCountOnceInEitherOrder() throws {
+        let original = try write([Lines.assistant(id: "a"), Lines.assistant(id: "b")].joined(separator: "\n") + "\n", to: "one.jsonl")
+        let fork = try write([Lines.assistant(id: "a"), Lines.assistant(id: "b"), Lines.assistant(id: "c")].joined(separator: "\n") + "\n", to: "two.jsonl")
+        let scanner = TranscriptUsageScanner()
+        var seen = Set<String>()
+        XCTAssertEqual(scanner.usage(atPaths: [original], seen: &seen).total.input, 20)
+        XCTAssertEqual(scanner.usage(atPaths: [fork], seen: &seen).total.input, 10)
+        seen = []
+        XCTAssertEqual(scanner.usage(atPaths: [fork, original], seen: &seen).total.input, 30)
+        seen = []
+        XCTAssertEqual(scanner.usage(atPaths: [], seen: &seen), .init())
+        // Once the original is deleted, the fork's copies count
+        try FileManager.default.removeItem(atPath: original)
+        XCTAssertEqual(scanner.usage(atPaths: [original, fork], seen: &seen).total.input, 30)
+    }
+
+    func testCallsWithoutAnIdAreAllCounted() throws {
+        let line = #"{"type":"assistant","message":{"usage":{"input_tokens":5}}}"#
+        XCTAssertEqual(TranscriptUsageScanner().usage(atPath: try write(line + "\n" + line + "\n")).total.input, 10)
     }
 
     func testMissingTimestampAndModelBinToUnknown() throws {

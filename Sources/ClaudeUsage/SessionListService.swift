@@ -5,6 +5,8 @@ struct DayTokens: Hashable {
     var output: Int = 0
     var cacheRead: Int = 0
     var cacheCreate: Int = 0
+    // The part of cacheCreate written with a 1 hour lifetime, which costs more
+    var cacheCreate1h: Int = 0
 
     // Current Opus-rate estimate, for when the model is unknown
     var estimatedCost: Double { ModelPricing.opus.cost(self) }
@@ -28,12 +30,14 @@ struct SessionInfo: Identifiable, Hashable {
     // Per-day token usage keyed by "yyyy-MM-dd" (UTC). Lets the cost chart
     // attribute long-running sessions to the days they were actually active.
     var dailyTokens: [String: DayTokens] = [:]
-    // Per-model token usage. Lets the cost-by-model chart use transcript
-    // data instead of the often-stale stats-cache.
+    // Per-model token usage, subagents included. Lets the cost-by-model chart
+    // use transcript data instead of the often-stale stats-cache.
     var modelTokens: [String: DayTokens] = [:]
     // Per-model, per-day token usage. Lets the model timeline show the days
     // each model was in use.
     var modelDailyTokens: [String: [String: DayTokens]] = [:]
+    // Per-model token usage without subagents, for the model badge
+    var mainModelTokens: [String: DayTokens] = [:]
     let linesAdded: Int
     let linesRemoved: Int
     let transcriptPath: String?
@@ -45,12 +49,13 @@ struct SessionInfo: Identifiable, Hashable {
     var totalMessages: Int { userMessageCount + assistantMessageCount }
     var displayTitle: String { customTitle ?? (firstPrompt.isEmpty ? "Session" : firstPrompt) }
 
-    // The model that accounted for the most input+output tokens in this session.
+    // The model that accounted for the most input+output tokens in this
+    // session's own conversation; subagents often run on a different model.
     // A session may span model upgrades (e.g. Opus 4.6 → 4.7 → 4.8), so we
     // pick the dominant one. nil if no transcript data is available.
     var primaryModel: String? {
-        guard !modelTokens.isEmpty else { return nil }
-        return modelTokens.max(by: { lhs, rhs in
+        let tokens = mainModelTokens.isEmpty ? modelTokens : mainModelTokens
+        return tokens.max(by: { lhs, rhs in
             (lhs.value.input + lhs.value.output) < (rhs.value.input + rhs.value.output)
         })?.key
     }
@@ -63,12 +68,12 @@ struct SessionInfo: Identifiable, Hashable {
 
     // Use live cost if available, otherwise price each model's tokens at its
     // own rates (ModelPricing), or everything at Opus rates when there's no
-    // per-model breakdown. Cache tokens are included: for long-running
-    // cache-heavy sessions they dominate the cost.
+    // per-model breakdown. Models with no known price add nothing. Cache tokens
+    // are included: for long-running cache-heavy sessions they dominate the cost.
     var estimatedCost: Double {
         if let live = liveCostUsd { return live }
         if !modelTokens.isEmpty {
-            return modelTokens.reduce(0) { $0 + ModelPricing.rates(for: $1.key).cost($1.value) }
+            return modelTokens.reduce(0) { $0 + ModelPricing.cost($1.value, model: $1.key) }
         }
         return ModelPricing.opus.cost(DayTokens(input: inputTokens, output: outputTokens,
                                                 cacheRead: cacheReadTokens, cacheCreate: cacheCreationTokens))
@@ -115,9 +120,8 @@ final class SessionListService: ObservableObject {
     private var pins: Set<String> = []
     private var titles: [String: String] = [:]
 
-    init() {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        claudeDir = "\(home)/.claude"
+    init(claudeDir: String = FileManager.default.homeDirectoryForCurrentUser.path + "/.claude") {
+        self.claudeDir = claudeDir
         sessionMetaDir = "\(claudeDir)/usage-data/session-meta"
         projectsDir = "\(claudeDir)/projects"
         bookmarksPath = "\(claudeDir)/bookmarks.json"
@@ -135,15 +139,9 @@ final class SessionListService: ObservableObject {
         isLoading = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            var sessions = self.loadAllSessions()
-
             // Merge in active sessions and live cost data from session-status
-            let activeSessions = self.loadActiveSessions()
+            var sessions = self.loadSessions()
             let liveCosts = self.loadLiveCosts()
-            let existingIds = Set(sessions.map { $0.sessionId })
-            for active in activeSessions where !existingIds.contains(active.sessionId) {
-                sessions.append(active)
-            }
             // Apply live costs to existing sessions
             for i in sessions.indices {
                 if let cost = liveCosts[sessions[i].sessionId] {
@@ -201,7 +199,7 @@ final class SessionListService: ObservableObject {
     }
 
     // Load active sessions from statusline data (for sessions that don't have meta files yet)
-    private func loadActiveSessions() -> [SessionInfo] {
+    private func loadActiveSessions(excluding known: Set<String>, seen: inout Set<String>) -> [SessionInfo] {
         let fm = FileManager.default
         let statusDir = "\(claudeDir)/session-status"
         guard let files = try? fm.contentsOfDirectory(atPath: statusDir) else { return [] }
@@ -216,15 +214,16 @@ final class SessionListService: ObservableObject {
                   now.timeIntervalSince(modDate) < 86400,
                   let data = fm.contents(atPath: path),
                   let status = try? JSONDecoder().decode(StatusLineData.self, from: data),
-                  let sessionId = status.sessionId else { continue }
+                  let sessionId = status.sessionId, !known.contains(sessionId) else { continue }
 
             let projectPath = status.cwd ?? "Unknown"
             let transcriptPath = findTranscript(sessionId: sessionId, projectPath: projectPath)
 
             // Parse transcript for accurate token usage including cache reads and per-day/per-model breakdown
             var usage = TranscriptUsageScanner.Usage()
+            var mainUsage = TranscriptUsageScanner.Usage()
             if let tp = transcriptPath {
-                usage = parseTranscriptUsage(at: tp)
+                (usage, mainUsage) = parseTranscriptUsage(at: tp, seen: &seen)
             } else {
                 usage.total = DayTokens(
                     input: status.contextWindow?.totalInputTokens ?? 0,
@@ -252,6 +251,7 @@ final class SessionListService: ObservableObject {
                 dailyTokens: usage.perDay,
                 modelTokens: usage.perModel,
                 modelDailyTokens: usage.perModelDay,
+                mainModelTokens: mainUsage.perModel,
                 linesAdded: status.cost?.totalLinesAdded ?? 0,
                 linesRemoved: status.cost?.totalLinesRemoved ?? 0,
                 transcriptPath: transcriptPath
@@ -440,21 +440,33 @@ final class SessionListService: ObservableObject {
 
     // MARK: - Private
 
-    private func loadAllSessions() -> [SessionInfo] {
+    // Every session with its token usage: finished ones from session-meta, then
+    // active ones that have no meta file yet
+    func loadSessions() -> [SessionInfo] {
+        var seen = Set<String>()
+        let finished = loadFinishedSessions(seen: &seen)
+        return finished + loadActiveSessions(excluding: Set(finished.map(\.sessionId)), seen: &seen)
+    }
+
+    private func loadFinishedSessions(seen: inout Set<String>) -> [SessionInfo] {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(atPath: sessionMetaDir) else { return [] }
 
         let isoFormatter = ISO8601DateFormatter()
         isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
 
-        var sessions: [SessionInfo] = []
-
+        var metas: [(meta: SessionMeta, start: Date)] = []
         for file in files where file.hasSuffix(".json") {
-            let path = "\(sessionMetaDir)/\(file)"
-            guard let data = fm.contents(atPath: path),
+            guard let data = fm.contents(atPath: "\(sessionMetaDir)/\(file)"),
                   let meta = try? JSONDecoder().decode(SessionMeta.self, from: data) else { continue }
+            metas.append((meta, isoFormatter.date(from: meta.startTime) ?? Date.distantPast))
+        }
+        // Oldest first, so calls copied into a resumed or forked session stay
+        // with the session that made them
+        metas.sort { ($0.start, $0.meta.sessionId) < ($1.start, $1.meta.sessionId) }
 
-            let startDate = isoFormatter.date(from: meta.startTime) ?? Date.distantPast
+        var sessions: [SessionInfo] = []
+        for (meta, startDate) in metas {
             let projectPath = meta.projectPath ?? "Unknown"
             let projectName = extractProjectName(projectPath)
             let transcriptPath = findTranscript(sessionId: meta.sessionId, projectPath: projectPath)
@@ -462,8 +474,9 @@ final class SessionListService: ObservableObject {
             // Get cache token counts and per-day/per-model breakdowns by
             // parsing the transcript (session-meta has neither)
             var usage = TranscriptUsageScanner.Usage()
+            var mainUsage = TranscriptUsageScanner.Usage()
             if let tp = transcriptPath {
-                usage = parseTranscriptUsage(at: tp)
+                (usage, mainUsage) = parseTranscriptUsage(at: tp, seen: &seen)
             } else {
                 usage.total = DayTokens(input: meta.inputTokens, output: meta.outputTokens, cacheRead: 0, cacheCreate: 0)
             }
@@ -486,6 +499,7 @@ final class SessionListService: ObservableObject {
                 dailyTokens: usage.perDay,
                 modelTokens: usage.perModel,
                 modelDailyTokens: usage.perModelDay,
+                mainModelTokens: mainUsage.perModel,
                 linesAdded: meta.linesAdded ?? 0,
                 linesRemoved: meta.linesRemoved ?? 0,
                 transcriptPath: transcriptPath
@@ -517,9 +531,14 @@ final class SessionListService: ObservableObject {
 
     // Usage for a transcript, broken down by day and by model. Each transcript
     // line carries a timestamp and the model that produced the message, so
-    // per-message tokens bin to both axes.
-    private func parseTranscriptUsage(at path: String) -> TranscriptUsageScanner.Usage {
-        usageScanner.usage(atPath: path)
+    // per-message tokens bin to both axes. `main` leaves out subagents.
+    private func parseTranscriptUsage(at path: String, seen: inout Set<String>) -> (all: TranscriptUsageScanner.Usage, main: TranscriptUsageScanner.Usage) {
+        var usage = usageScanner.usage(atPaths: [path], seen: &seen)
+        let main = usage
+        for call in usageScanner.calls(atPaths: TranscriptUsageScanner.subagentTranscripts(ofSession: path), seen: &seen) {
+            usage.add(call)
+        }
+        return (usage, main)
     }
 
     private func findTranscript(sessionId: String, projectPath: String) -> String? {

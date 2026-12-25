@@ -58,11 +58,14 @@ struct TranscriptUsageLine {
         messageId = msg["id"] as? String
         model = msg["model"] as? String
         timestamp = json["timestamp"] as? String
+        let cacheCreate = (usage["cache_creation_input_tokens"] as? Int) ?? 0
+        let byTTL = usage["cache_creation"] as? [String: Any]
         tokens = DayTokens(
             input: (usage["input_tokens"] as? Int) ?? 0,
             output: (usage["output_tokens"] as? Int) ?? 0,
             cacheRead: (usage["cache_read_input_tokens"] as? Int) ?? 0,
-            cacheCreate: (usage["cache_creation_input_tokens"] as? Int) ?? 0
+            cacheCreate: cacheCreate,
+            cacheCreate1h: min((byTTL?["ephemeral_1h_input_tokens"] as? Int) ?? 0, cacheCreate)
         )
     }
 }
@@ -73,6 +76,7 @@ extension DayTokens {
         lhs.output += rhs.output
         lhs.cacheRead += rhs.cacheRead
         lhs.cacheCreate += rhs.cacheCreate
+        lhs.cacheCreate1h += rhs.cacheCreate1h
     }
 
     /// Share of prompt tokens served from cache, or nil with no prompt tokens

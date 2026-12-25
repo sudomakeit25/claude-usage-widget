@@ -10,8 +10,9 @@ enum Lines {
 
     /// An assistant line carrying usage, as Claude Code writes one per content block
     static func assistant(id: String, model: String = "claude-opus-5-5", timestamp: String = "2026-10-27T10:00:00.000Z",
-                          input: Int = 10, output: Int = 20, cacheRead: Int = 900, cacheCreate: Int = 90) -> String {
-        #"{"type":"assistant","timestamp":"\#(timestamp)","message":{"id":"\#(id)","model":"\#(model)","content":[{"type":"text"}],"usage":{"input_tokens":\#(input),"output_tokens":\#(output),"cache_read_input_tokens":\#(cacheRead),"cache_creation_input_tokens":\#(cacheCreate)}}}"#
+                          input: Int = 10, output: Int = 20, cacheRead: Int = 900, cacheCreate: Int = 90, cacheCreate1h: Int? = nil) -> String {
+        let byTTL = cacheCreate1h.map { #","cache_creation":{"ephemeral_5m_input_tokens":\#(cacheCreate - $0),"ephemeral_1h_input_tokens":\#($0)}"# } ?? ""
+        return #"{"type":"assistant","timestamp":"\#(timestamp)","message":{"id":"\#(id)","model":"\#(model)","content":[{"type":"text"}],"usage":{"input_tokens":\#(input),"output_tokens":\#(output),"cache_read_input_tokens":\#(cacheRead),"cache_creation_input_tokens":\#(cacheCreate)\#(byTTL)}}}"#
     }
 }
 

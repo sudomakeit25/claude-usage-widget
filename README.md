@@ -124,6 +124,7 @@ The app reads data from several sources in `~/.claude/`:
 | `rate-limits.json` | Latest session's full statusline data | Every statusline refresh |
 | `stats-cache.json` | Historical daily activity, model usage | Periodically by Claude Code |
 | `usage-data/session-meta/` | Per-session metadata (tokens, tools, duration) | When sessions end |
+| `projects/**/*.jsonl` | Transcripts of sessions and their subagents (tokens and cost per model and day) | After every response |
 | `projects/*/memory/` | Auto-memory files | When Claude writes memory |
 
 The statusline hook writes per-session JSON files so the widget can track multiple concurrent sessions.
@@ -141,7 +142,7 @@ The statusline hook writes per-session JSON files so the widget can track multip
 |--------|-------------|
 | **Current session (5-hour)** | Usage % of your rolling 5-hour rate limit window |
 | **All models (7-day)** | Usage % of your rolling 7-day rate limit window |
-| **API equiv.** | What the session's token usage would cost at standard API pricing. On Max/Pro plans this is informational, not an actual charge |
+| **API equiv.** | What the session's token usage would cost at standard API pricing, subagents included. Models without a known Claude price show as "no price" and aren't in the totals. On Max/Pro plans this is informational, not an actual charge |
 | **Prompts** | Number of messages you typed (excludes tool results and subagent messages) |
 | **Messages** | Total messages in the conversation (user + assistant + tool results) |
 | **ctx %** | How much of the model's context window is used |

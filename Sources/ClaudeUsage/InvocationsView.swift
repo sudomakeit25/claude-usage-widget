@@ -1,22 +1,43 @@
 import SwiftUI
 
-// A single API call extracted from a transcript JSONL line. One transcript
-// entry with a `message.usage` block becomes one Invocation row.
+// A single API call from a session's transcript or one of its subagents'
 struct Invocation: Identifiable, Hashable {
     let id = UUID()
     let timestamp: Date
     let sessionId: String
     let projectName: String
     let model: String
-    let inputTokens: Int
-    let outputTokens: Int
-    let cacheRead: Int
-    let cacheWrite: Int
+    let tokens: DayTokens
+    // 0 when the model has no known price; see `hasPrice`
+    let cost: Double
+    let hasPrice: Bool
 
-    // Opus rates by default. For known models, swap in the right rate.
-    var cost: Double {
-        ModelPricing.rates(for: model).cost(DayTokens(input: inputTokens, output: outputTokens,
-                                                      cacheRead: cacheRead, cacheCreate: cacheWrite))
+    var inputTokens: Int { tokens.input }
+    var outputTokens: Int { tokens.output }
+    var cacheRead: Int { tokens.cacheRead }
+    var cacheWrite: Int { tokens.cacheCreate }
+
+    init(call: TranscriptUsageScanner.Call, session: SessionInfo) {
+        timestamp = call.timestamp ?? session.startTime
+        sessionId = session.sessionId
+        projectName = session.projectName
+        model = call.model
+        tokens = call.tokens
+        let rates = ModelPricing.rates(for: call.model)
+        cost = rates?.cost(call.tokens) ?? 0
+        hasPrice = rates != nil
+    }
+
+    /// Every call made by `sessions` and their subagents, each once. Oldest
+    /// session first, so a call copied into a fork stays with the original.
+    static func load(_ sessions: [SessionInfo]) -> [Invocation] {
+        let scanner = TranscriptUsageScanner()
+        var seen = Set<String>()
+        return sessions.sorted { ($0.startTime, $0.sessionId) < ($1.startTime, $1.sessionId) }.flatMap { session -> [Invocation] in
+            guard let path = session.transcriptPath else { return [] }
+            let paths = [path] + TranscriptUsageScanner.subagentTranscripts(ofSession: path)
+            return scanner.calls(atPaths: paths, seen: &seen).map { Invocation(call: $0, session: session) }
+        }
     }
 }
 
@@ -84,7 +105,7 @@ struct InvocationsView: View {
                     .width(100)
 
                     TableColumn("Cost", value: \.cost) { inv in
-                        Text(String(format: "$%.4f", inv.cost))
+                        Text(inv.hasPrice ? String(format: "$%.4f", inv.cost) : "no price")
                             .font(.system(.body, design: .monospaced))
                             .foregroundStyle(.orange)
                             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -137,47 +158,12 @@ struct InvocationsView: View {
         guard invocations.isEmpty else { return }
         isLoading = true
         DispatchQueue.global(qos: .userInitiated).async {
-            let all = sessions.flatMap { parseTranscript(session: $0) }
-            let sorted = all.sorted { $0.timestamp > $1.timestamp }
+            let sorted = Invocation.load(sessions).sorted { $0.timestamp > $1.timestamp }
             DispatchQueue.main.async {
                 self.invocations = sorted
                 self.isLoading = false
             }
         }
-    }
-
-    private func parseTranscript(session: SessionInfo) -> [Invocation] {
-        guard let path = session.transcriptPath,
-              let data = FileManager.default.contents(atPath: path),
-              let text = String(data: data, encoding: .utf8) else { return [] }
-
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-
-        var out: [Invocation] = []
-        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-            guard let lineData = line.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                  let msg = json["message"] as? [String: Any],
-                  let usage = msg["usage"] as? [String: Any] else { continue }
-
-            let tsString = json["timestamp"] as? String ?? ""
-            let timestamp = iso.date(from: tsString) ?? session.startTime
-            let model = (msg["model"] as? String) ?? "unknown"
-
-            let inv = Invocation(
-                timestamp: timestamp,
-                sessionId: session.sessionId,
-                projectName: session.projectName,
-                model: model,
-                inputTokens: (usage["input_tokens"] as? Int) ?? 0,
-                outputTokens: (usage["output_tokens"] as? Int) ?? 0,
-                cacheRead: (usage["cache_read_input_tokens"] as? Int) ?? 0,
-                cacheWrite: (usage["cache_creation_input_tokens"] as? Int) ?? 0
-            )
-            out.append(inv)
-        }
-        return out
     }
 
     private func formatDate(_ d: Date) -> String {
